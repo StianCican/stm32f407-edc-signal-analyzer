@@ -21,9 +21,6 @@ u8 timeout;
 u16 adc_dma_buf[FFT_LENGTH];
 volatile u8 dma_done = 0;
 
-// DDS debug
-volatile u32 isr_cnt = 0;
-
 // DDS globals
 u16 sine_tbl[256];
 u32 dds_phase = 0;
@@ -74,10 +71,8 @@ void TIM4_IRQHandler(void)
     if (TIM_GetITStatus(TIM4, TIM_IT_Update) == SET)
     {
         dds_phase += dds_step;
-        u16 val = sine_tbl[(dds_phase >> 24) & 255];
-        DAC_SetChannel1Data(DAC_Align_12b_R, val);
+        DAC_SetChannel1Data(DAC_Align_12b_R, sine_tbl[(dds_phase >> 24) & 255]);
         LED1 = !LED1;
-        isr_cnt++;
     }
     TIM_ClearITPendingBit(TIM4, TIM_IT_Update);
 }
@@ -185,9 +180,8 @@ int main(void)
 
     ADC_DMA_Init();
     TIM2_ADCtrig_Init(adc_arr, adc_psc);
-    TIM_Cmd(TIM2, ENABLE);              // TIM2 runs continuously
     ADC_DMACmd(ADC1, ENABLE);
-    ADC_Cmd(ADC1, ENABLE);             // ADC runs continuously
+    ADC_Cmd(ADC1, ENABLE);
 
     NVIC_InitStructure.NVIC_IRQChannel = DMA2_Stream0_IRQn;
     NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x00;
@@ -222,32 +216,62 @@ int main(void)
         }
         else if (key == KEY0_PRES)
         {
-            printf("Capturing %d pts...\r\n", FFT_LENGTH);
-
-            // DMA is the only thing we restart. TIM2 and ADC keep running.
+            // RCC hardware reset: TIM2, ADC1, DMA2
+            TIM_Cmd(TIM2, DISABLE);
+            ADC_Cmd(ADC1, DISABLE);
             DMA_Cmd(DMA2_Stream0, DISABLE);
             while (DMA_GetCmdStatus(DMA2_Stream0) != DISABLE);
-            DMA_DeInit(DMA2_Stream0);
+
+            RCC_APB1PeriphResetCmd(RCC_APB1Periph_TIM2, ENABLE);
+            RCC_APB1PeriphResetCmd(RCC_APB1Periph_TIM2, DISABLE);
+            RCC_APB2PeriphResetCmd(RCC_APB2Periph_ADC1, ENABLE);
+            RCC_APB2PeriphResetCmd(RCC_APB2Periph_ADC1, DISABLE);
+            RCC_AHB1PeriphResetCmd(RCC_AHB1Periph_DMA2, ENABLE);
+            RCC_AHB1PeriphResetCmd(RCC_AHB1Periph_DMA2, DISABLE);
+
+            // Re-init DMA
             ADC_DMA_Init();
             DMA_ITConfig(DMA2_Stream0, DMA_IT_TC, ENABLE);
-            TIM_SetCounter(TIM3, 0); timeout = 0; dma_done = 0;
             DMA_Cmd(DMA2_Stream0, ENABLE);
 
-            while (!dma_done);
+            // Re-init TIM2
+            TIM2_ADCtrig_Init(adc_arr, adc_psc);
 
+            // Re-init ADC
+            {
+                ADC_CommonInitTypeDef cis;
+                ADC_InitTypeDef is;
+                RCC_APB2PeriphClockCmd(RCC_APB2Periph_ADC1, ENABLE);
+                cis.ADC_Mode = ADC_Mode_Independent;
+                cis.ADC_TwoSamplingDelay = ADC_TwoSamplingDelay_5Cycles;
+                cis.ADC_DMAAccessMode = ADC_DMAAccessMode_Disabled;
+                cis.ADC_Prescaler = ADC_Prescaler_Div4;
+                ADC_CommonInit(&cis);
+                is.ADC_Resolution = ADC_Resolution_12b;
+                is.ADC_ScanConvMode = DISABLE;
+                is.ADC_ContinuousConvMode = DISABLE;
+                is.ADC_ExternalTrigConvEdge = ADC_ExternalTrigConvEdge_Rising;
+                is.ADC_ExternalTrigConv = ADC_ExternalTrigConv_T2_TRGO;
+                is.ADC_DataAlign = ADC_DataAlign_Right;
+                is.ADC_NbrOfConversion = 1;
+                ADC_Init(ADC1, &is);
+                ADC_RegularChannelConfig(ADC1, ADC_Channel_5, 1, ADC_SampleTime_15Cycles);
+                ADC_DMACmd(ADC1, ENABLE);
+                ADC_Cmd(ADC1, ENABLE);
+            }
+
+            // Start capture
+            TIM_SetCounter(TIM3, 0); timeout = 0; dma_done = 0;
+            TIM_Cmd(TIM2, ENABLE);
+            while (!dma_done);
             float sample_time_us = (float)(TIM_GetCounter(TIM3) + (u32)timeout * 65536);
             float actual_fs = FFT_LENGTH / (sample_time_us / 1000000.0f);
 
-            printf("RAW[0..15]: ");
-            for (i = 0; i < 16; i++) printf("%d ", adc_dma_buf[i]);
-            printf("\r\n");
-
-            for (i = 0; i < FFT_LENGTH; i++)
-            {
+            // FFT
+            for (i = 0; i < FFT_LENGTH; i++) {
                 fft_input[2 * i] = (float)adc_dma_buf[i];
                 fft_input[2 * i + 1] = 0;
             }
-
             apply_hanning(fft_input, FFT_LENGTH);
             TIM_SetCounter(TIM3, 0); timeout = 0;
             arm_cfft_radix4_f32(&scfft, fft_input);
@@ -256,20 +280,17 @@ int main(void)
 
             float max_mag = 0; u16 max_bin = 0;
             for (i = 5; i < FFT_LENGTH / 2; i++)
-            { if (fft_output[i] > max_mag) { max_mag = fft_output[i]; max_bin = i; } }
+                if (fft_output[i] > max_mag) { max_mag = fft_output[i]; max_bin = i; }
 
             float fres = actual_fs / FFT_LENGTH;
-            printf("Set=%.0f Hz -> ", target_freq);
-            printf("%.0f us (%.1f kHz) | FFT %.3f ms | bin[%d] Freq=%.0f Hz | DC=%.3fV Amp=%.3fV\r\n\r\n",
-                   sample_time_us, actual_fs / 1000, time / 1000, max_bin, max_bin * fres,
-                   fft_output[0] / FFT_LENGTH * 3.3f / 4096, max_mag * 2 / FFT_LENGTH * 3.3f / 4096);
+            printf("Set=%.0f -> %.0fus(%.1fkHz) FFT=%.2fms bin[%d]=%.0fHz DC=%.2fV Amp=%.2fV\r\n\r\n",
+                target_freq,
+                sample_time_us, actual_fs / 1000, time / 1000,
+                max_bin, max_bin * fres,
+                fft_output[0] / FFT_LENGTH * 3.3f / 4096,
+                max_mag * 2 / FFT_LENGTH * 3.3f / 4096);
         }
         else { delay_ms(10); }
         t++; if ((t % 50) == 0) LED0 = !LED0;
-        if ((t % 100) == 0)
-        {
-            printf("ISR: %lu Hz | phase: %lu\r\n", isr_cnt, dds_phase);
-            isr_cnt = 0;
-        }
     }
 }
