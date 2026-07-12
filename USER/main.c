@@ -133,12 +133,12 @@ int main(void)
     float time;
 
     // Config
-    u16 adc_arr = 83, adc_psc = 4;       // ADC: 200kHz
+    u16 adc_arr = 41, adc_psc = 3;       // ADC: 500kHz
     u32 adc_fs = 84000000 / ((adc_arr + 1) * (adc_psc + 1));
 
     u16 dds_arr = 83, dds_psc = 9;       // DDS: 100kHz
     dds_fs = 84000000 / ((dds_arr + 1) * (dds_psc + 1));
-    target_freq = 1000.0f;
+    target_freq = 2000.0f;
     dds_step = (u32)(target_freq * 4294967296.0f / dds_fs);
 
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
@@ -176,7 +176,7 @@ int main(void)
     ADC_InitStructure.ADC_DataAlign = ADC_DataAlign_Right;
     ADC_InitStructure.ADC_NbrOfConversion = 1;
     ADC_Init(ADC1, &ADC_InitStructure);
-    ADC_RegularChannelConfig(ADC1, ADC_Channel_5, 1, ADC_SampleTime_15Cycles);
+    ADC_RegularChannelConfig(ADC1, ADC_Channel_5, 1, ADC_SampleTime_3Cycles);
 
     ADC_DMA_Init();
     TIM2_ADCtrig_Init(adc_arr, adc_psc);
@@ -255,7 +255,7 @@ int main(void)
                 is.ADC_DataAlign = ADC_DataAlign_Right;
                 is.ADC_NbrOfConversion = 1;
                 ADC_Init(ADC1, &is);
-                ADC_RegularChannelConfig(ADC1, ADC_Channel_5, 1, ADC_SampleTime_15Cycles);
+                ADC_RegularChannelConfig(ADC1, ADC_Channel_5, 1, ADC_SampleTime_3Cycles);
                 ADC_DMACmd(ADC1, ENABLE);
                 ADC_Cmd(ADC1, ENABLE);
             }
@@ -279,16 +279,35 @@ int main(void)
             arm_cmplx_mag_f32(fft_input, fft_output, FFT_LENGTH);
 
             float max_mag = 0; u16 max_bin = 0;
-            for (i = 5; i < FFT_LENGTH / 2; i++)
+            for (i = 2; i < FFT_LENGTH / 2 - 1; i++)
                 if (fft_output[i] > max_mag) { max_mag = fft_output[i]; max_bin = i; }
 
+            // Parabolic interpolation for sub-bin precision
+            float freq_hz, amp_v;
             float fres = actual_fs / FFT_LENGTH;
-            printf("Set=%.0f -> %.0fus(%.1fkHz) FFT=%.2fms bin[%d]=%.0fHz DC=%.2fV Amp=%.2fV\r\n\r\n",
+            if (max_bin > 1 && max_bin < FFT_LENGTH / 2 - 1)
+            {
+                float A0 = fft_output[max_bin - 1];
+                float A1 = fft_output[max_bin];
+                float A2 = fft_output[max_bin + 1];
+                float delta = (A2 - A0) / (2.0f * (2.0f * A1 - A0 - A2));
+                float fine_bin = (float)max_bin + delta;
+                freq_hz = fine_bin * fres;
+                float A_peak = A1 + 0.5f * delta * (A2 - A0);
+                amp_v = A_peak * 2.0f / FFT_LENGTH * 3.3f / 4096;
+            }
+            else
+            {
+                freq_hz = max_bin * fres;
+                amp_v = max_mag * 2.0f / FFT_LENGTH * 3.3f / 4096;
+            }
+
+            printf("Set=%.0f -> %.0fus(%.1fkHz) FFT=%.2fms bin[%d] Freq=%.1fHz DC=%.2fV Amp=%.2fV\r\n\r\n",
                 target_freq,
                 sample_time_us, actual_fs / 1000, time / 1000,
-                max_bin, max_bin * fres,
+                max_bin, freq_hz,
                 fft_output[0] / FFT_LENGTH * 3.3f / 4096,
-                max_mag * 2 / FFT_LENGTH * 3.3f / 4096);
+                amp_v);
         }
         else { delay_ms(10); }
         t++; if ((t % 50) == 0) LED0 = !LED0;
