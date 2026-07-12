@@ -1,0 +1,31 @@
+# Keil MDK build artifacts
+*.o
+*.crf
+*.d
+*.dep
+*.lst
+*.lnp
+*.axf
+*.hex
+*.htm
+*.build_log.htm
+*.iex
+JLinkLog.txt
+JLinkSettings.ini
+
+# Keil project user files
+*.uvgui.*
+*.uvguix.*
+*.uvopt
+*.uvoptx
+*.scvd
+*.dbgconf
+RTE/
+
+# Editor/OS files
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
